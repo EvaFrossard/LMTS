@@ -1,0 +1,155 @@
+clear; clc;
+% Create a folder to store results with timestamp
+resultsFolder = fullfile(pwd, "measurement_results");
+if ~exist(resultsFolder, 'dir')
+    mkdir(resultsFolder);
+end
+timestamp = datestr(now, "yyyy-mm-dd_HHMMSS");
+baseName = fullfile(resultsFolder, ["chirp_result_" timestamp]);
+
+% Define file names for MATLAB .mat and CSV exports
+matFile = baseName + ".mat";
+csvFile_H = baseName + "_H.csv";
+csvFile_f = baseName + "_f.csv";
+
+% Save filenames (useful when loading)
+meta.files = struct('mat', char(matFile), 'H_csv', char(csvFile_H), 'f_csv', char(csvFile_f));
+
+% Provide variables to caller: results will be saved after measurement completes
+saveResultsInfo.resultsFolder = resultsFolder;
+saveResultsInfo.baseName = baseName;
+saveResultsInfo.matFile = matFile;
+saveResultsInfo.csvFile_H = csvFile_H;
+saveResultsInfo.csvFile_f = csvFile_f;
+
+% Attach saveResultsInfo to base workspace so runChirpSweep / plotResults can use it
+assignin('base', 'saveResultsInfo', saveResultsInfo);
+% Basic self-check: ensure required functions and DAQ support exist
+errors = {};
+% Check for Data Acquisition Toolbox
+if ~license('test','Data_Acq_Toolbox')
+    errors{end+1} = "Data Acquisition Toolbox license not available.";
+end
+% Check for required local functions
+requiredFuncs = {'getParameters','setupDAQ','runChirpSweep','plotResults','saveMeasurement'};
+for k = 1:numel(requiredFuncs)
+    if ~exist(requiredFuncs{k}, 'local') && ~exist(requiredFuncs{k}, 'file')
+        errors{end+1} = "Required function missing: " + requiredFuncs{k};
+    end
+end
+
+% Report results of basic checks
+if ~isempty(errors)
+    fprintf("Self-check failed:\n");
+    for k = 1:numel(errors)
+        fprintf(" - %s\n", errors{k});
+    end
+    error("Preflight checks failed. See messages above.");
+else
+    fprintf("Basic self-checks passed. Proceeding with measurement.\n");
+end
+
+% Prompt user to continue (avoid accidental hardware runs)
+prompt = "Continue and perform measurement with connected DAQ device Dev1? Y/N [N]: ";
+str = input(prompt,'s');
+if isempty(str); str = 'N'; end
+if upper(str(1)) ~= 'Y'
+    fprintf("Measurement aborted by user.\n");
+    return;
+end
+
+% Run measurement and save results
+params = getParameters();      % already called later, but safe to refresh
+d = setupDAQ(params);
+try
+    [f, H] = runChirpSweep(d, params);
+    % Recreate time & signals for saving: generate outputSignal and inputSignal from device read
+    t = (0:1/d.Rate:params.duration)';
+    outputSignal = params.amp * chirp(t, params.f_start, params.duration, params.f_end,"linear");
+    % Acquire the recorded input again synchronously to ensure saved signals match H calculation
+    data = read(d, seconds(params.duration)); % read blocking input
+    if isfield(data, 'Dev1_ai0')
+        inputSignal = data.Dev1_ai0;
+    else
+        % Fallback: try to reuse runChirpSweep read by re-running readwrite in a safe way
+        data2 = readwrite(d, outputSignal);
+        inputSignal = data2.Dev1_ai0;
+    end
+
+    saveMeasurement(f, H, outputSignal, inputSignal, params);
+    fprintf("Measurement complete. Results saved to:\n  %s\n  %s\n  %s\n", char(saveResultsInfo.matFile), char(saveResultsInfo.csvFile_H), char(saveResultsInfo.csvFile_f));
+catch ME
+    clear d
+    rethrow(ME)
+end
+
+clear d
+params = getParameters();
+d = setupDAQ(params);
+
+[f, H] = runChirpSweep(d, params);
+
+plotResults(f, H);
+
+clear d
+
+function params = getParameters()
+    params.f_start = 10;       % Hz
+    params.f_end   = 1000;     % Hz
+    params.amp     = 0.1;     % Volts (TODO: demander Thomas)
+    params.duration = 5;     % seconds 
+    params.rate = 10000;      % sampling rate 
+end
+
+function d = setupDAQ(params)
+    d = daq("ni");
+
+    addoutput(d,"Dev1","ao0","Voltage");
+
+    ch = addinput(d,"Dev1","ai0","Voltage");
+    ch.TerminalConfig = "Differential"; % Measure voltage diff
+
+    d.Rate = params.rate;
+end
+
+function [f, H] = runChirpSweep(d, params)
+
+    t = (0:1/d.Rate:params.duration)';
+    outputSignal = params.amp * chirp(t, params.f_start, params.duration, params.f_end,"linear"); % linear chirp
+
+    % Run synchronized output + input
+    data = readwrite(d, outputSignal);
+    inputSignal = data.Dev1_ai0;
+
+    % Optional: remove mean TODO: voir DC offset
+    % inputSignal  = inputSignal  - mean(inputSignal);
+    % outputSignal = outputSignal - mean(outputSignal);
+
+    % Transfer function estimate
+    [H, f] = tfestimate(outputSignal, inputSignal, hanning(2048), 1024, 2048, d.Rate);
+end
+
+function plotResults(f, H)
+
+    plot(f, 20*log10(abs(H)))
+    xlabel('Frequency (Hz)')
+    ylabel('Magnitude (dB)')
+    xlim([0,1000])
+    grid on
+end
+
+
+function saveMeasurement(f, H, outputSignal, inputSignal, params)
+    info = evalin('base', 'saveResultsInfo');
+
+    % Save MATLAB .mat (preserves complex H)
+    save(info.matFile, 'f', 'H', 'outputSignal', 'inputSignal', 'params', '-v7.3');
+
+    % Save frequency vector and magnitude & phase of H
+    T = table(f(:), real(H(:)), imag(H(:)), abs(H(:)), angle(H(:)), ...
+        'VariableNames', {'frequency_Hz','H_real','H_imag','H_abs','H_angle_rad'});
+    writetable(T, info.csvFile_H);
+
+    % Also save f alone for convenience
+    writetable(table(f(:), 'VariableNames', {'frequency_Hz'}), info.csvFile_f);
+end
